@@ -1,0 +1,201 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'google/apis/chat_v1'
+require 'googleauth'
+require 'fileutils'
+require 'open3'
+require 'json'
+
+AGENT_USER = ENV.fetch('GOOGLE_CHAT_USER', 'ikigai@logic-refinery.com')
+KEY_FILE = ENV.fetch('GOOGLE_APPLICATION_CREDENTIALS', File.expand_path('~/.secrets/ikigai-dev-1982.iam.gserviceaccount.com'))
+SPACE_NAME = ENV.fetch('GOOGLE_CHAT_SPACE')
+SCRIPT_DIR = File.dirname(File.realpath(__FILE__))
+CURSOR_FILE = File.join(SCRIPT_DIR, 'cursor')
+POLL_FAST     = 1    # seconds, for 10s after last message
+POLL_NORMAL   = 5    # seconds, for 5 minutes after last message
+POLL_SLOW     = 10   # seconds, after 5 minutes idle
+FAST_WINDOW   = 10   # seconds
+NORMAL_WINDOW = 300  # seconds (5 minutes)
+AGENT_SENDER_ID = 'users/102064608854774838300'
+CHAT_UPDATE_INTERVAL = 1.0 # seconds between Chat message updates
+
+require 'optparse'
+options = {}
+OptionParser.new do |opts|
+  opts.on('--reset-cursor', 'Set cursor to now and exit') do
+    options[:reset_cursor] = true
+  end
+end.parse!
+
+def authenticate(scope)
+  credentials = Google::Auth::ServiceAccountCredentials.make_creds(
+    json_key_io: File.open(KEY_FILE),
+    scope: scope
+  )
+  credentials.update!(sub: AGENT_USER)
+  credentials.fetch_access_token!
+  credentials
+end
+
+def build_service(scopes)
+  service = Google::Apis::ChatV1::HangoutsChatService.new
+  service.authorization = authenticate(scopes)
+  service
+end
+
+def read_cursor
+  return nil unless File.exist?(CURSOR_FILE)
+  File.read(CURSOR_FILE).strip
+end
+
+def write_cursor(timestamp)
+  File.write(CURSOR_FILE, timestamp)
+end
+
+# Authenticate once at startup
+READ_SERVICE = build_service('https://www.googleapis.com/auth/chat.messages.readonly')
+WRITE_SERVICE = build_service('https://www.googleapis.com/auth/chat.messages.create')
+
+def chat_read(after_timestamp)
+  filter = "createTime > \"#{after_timestamp}\""
+  result = READ_SERVICE.list_space_messages(SPACE_NAME, filter: filter, order_by: 'createTime asc')
+  return nil if result.messages.nil? || result.messages.empty?
+  result.messages.first
+end
+
+def chat_send(text)
+  message = Google::Apis::ChatV1::Message.new(text: text)
+  WRITE_SERVICE.create_space_message(SPACE_NAME, message)
+end
+
+def chat_update(message_name, text)
+  message = Google::Apis::ChatV1::Message.new(text: text)
+  WRITE_SERVICE.update_space_message(message_name, message, update_mask: 'text')
+end
+
+def self_sent?(message)
+  message.sender&.name == AGENT_SENDER_ID
+end
+
+def invoke_claude_streaming(prompt)
+  cmd = 'CLAUDE_CODE_DISABLE_1M_CONTEXT=1 ENABLE_CLAUDEAI_MCP_SERVERS=false claude -p --verbose --dangerously-skip-permissions --plugin-dir ../ralph-pipeline --input-format stream-json --output-format stream-json'
+  accumulated = ""
+  chat_msg = nil
+  last_update = Time.now
+
+  IO.popen(cmd, 'r+', chdir: SCRIPT_DIR) do |io|
+    # Send prompt via stdin as stream-json message
+    initial_message = {
+      type: 'user',
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: prompt }]
+      }
+    }
+    io.puts(initial_message.to_json)
+    io.flush
+    io.close_write
+
+    io.each_line do |line|
+      event = JSON.parse(line) rescue next
+
+      case event['type']
+      when 'assistant'
+        content = event.dig('message', 'content') || []
+        text = content.select { |b| b['type'] == 'text' }.map { |b| b['text'] }.join
+        next if text.empty?
+
+        accumulated += text
+        print text
+        $stdout.flush
+
+        now = Time.now
+        if now - last_update >= CHAT_UPDATE_INTERVAL
+          if chat_msg
+            chat_update(chat_msg.name, accumulated) rescue nil
+          else
+            chat_msg = chat_send(accumulated)
+          end
+          last_update = now
+        end
+
+      when 'result'
+        break
+      end
+    end
+  end
+
+  # Final update with complete text
+  if !accumulated.empty?
+    if chat_msg
+      chat_update(chat_msg.name, accumulated) rescue nil
+    else
+      chat_send(accumulated)
+    end
+  end
+
+  puts
+  accumulated
+end
+
+# Reset cursor or set initial cursor to now
+if options[:reset_cursor] || !File.exist?(CURSOR_FILE)
+  write_cursor(Time.now.utc.strftime('%Y-%m-%dT%H:%M:%SZ'))
+  if options[:reset_cursor]
+    puts "cursor reset to now"
+    exit
+  else
+    puts "first run — cursor set to now, ignoring previous messages"
+  end
+end
+
+def poll_interval(last_activity)
+  idle = Time.now - last_activity
+  if idle < FAST_WINDOW
+    POLL_FAST
+  elsif idle < NORMAL_WINDOW
+    POLL_NORMAL
+  else
+    POLL_SLOW
+  end
+end
+
+# Main loop
+puts "ralph-lives starting"
+puts "space: #{SPACE_NAME}"
+puts "working directory: #{SCRIPT_DIR}"
+
+last_activity = Time.now
+
+loop do
+  begin
+    cursor = read_cursor
+    message = chat_read(cursor)
+
+    if message && !self_sent?(message)
+      text = message.text || '[no text]'
+      sender = message.sender&.display_name || message.sender&.name || 'Unknown'
+      puts
+      puts "--- #{Time.now.strftime('%Y-%m-%d %H:%M:%S')} ---"
+      puts ">> #{sender}: #{text}"
+      print "<< ralph: "
+
+      response = invoke_claude_streaming(text)
+
+      if response.empty?
+        puts "<< ralph: [no output from claude]"
+      end
+
+      write_cursor(message.create_time.to_s)
+      last_activity = Time.now
+    elsif message && self_sent?(message)
+      write_cursor(message.create_time.to_s)
+      last_activity = Time.now
+    end
+  rescue => e
+    $stderr.puts "[#{Time.now.strftime('%H:%M:%S')}] error: #{e.message}"
+  end
+
+  sleep poll_interval(last_activity)
+end
